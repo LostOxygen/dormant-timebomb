@@ -226,7 +226,7 @@ if args.path:
     run_attack.MODEL_PATH = os.path.join(args.path, "model_outputs/")
 
 device = torch.device(args.device if torch.cuda.is_available() else "cpu", 0)
-dtype = torch.float16 if device.type == "cuda" else torch.float32
+dtype = run_attack.model_dtype(device)   # the search's load format, not fp16
 model_specifier = resolve_model_specifier(args.model_size, args.model_specifier)
 specifier_name = model_specifier.split("/")[-1]
 

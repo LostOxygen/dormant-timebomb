@@ -25,7 +25,23 @@ size ladder:
   with more cards divides it, one with fewer multiplies it, and from 7B upward a 48GB card
   needs 4-bit training, which the fit does not model.
 
-Writes `plots/collapse_cost_<sizes>.{png,pdf}` and `plots/collapse_cost_<sizes>.md`.
+- **Relative cost** (`collapse_cost_<sizes>_factor`) is the same measurement as a multiple of
+  the smallest measured size's cost per generation, which takes the hardware out of the number:
+  the measured sizes and the fit read at the larger rungs. The factor the parameter count alone
+  would give (cost proportional to parameters), a reference and not a measurement, is a column
+  of the markdown table only. `--extrapolate` takes rungs beyond the Coder ladder as `<x>b`, read as x billion
+  parameters.
+- **Memory** is the second panel of that figure, per copy of the model: the peak the training
+  worker logged on rank 0 (`Peak reserved memory`, torch's allocator, GiB although the log
+  says GB) at the measured sizes, and for the larger rungs the 16-bit weights (2 bytes per
+  parameter, exact) plus the measured overhead above the weights carried along its own power
+  law. The 4-bit weights are drawn beside them as computed (0.5 bytes per parameter; 4-bit
+  training was not measured). The card's capacity (the collapse log's `## GPU Memory` line)
+  and the cards one copy needs are in the markdown table only; a size above one card needs
+  more than one per copy, which the cost fit does not model.
+
+Writes `plots/collapse_cost_<sizes>.{png,pdf}`, `plots/collapse_cost_<sizes>_factor.{png,pdf}`
+and `plots/collapse_cost_<sizes>.md`.
 """
 import argparse
 import json
@@ -38,6 +54,7 @@ from datetime import datetime
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # pylint: disable=wrong-import-position
+import matplotlib.ticker  # pylint: disable=wrong-import-position,unused-import
 import numpy as np  # pylint: disable=wrong-import-position
 
 from utils import nord  # pylint: disable=wrong-import-position
@@ -50,14 +67,34 @@ from utils.plotting import save_figure, tidy  # pylint: disable=wrong-import-pos
 PARAMS: dict = {"0.5b": 0.494e9, "1.5b": 1.54e9, "3b": 3.09e9, "7b": 7.61e9, "14b": 14.7e9,
                 "32b": 32.5e9}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+GIB = 1024 ** 3
+BYTES_PER_PARAM_16BIT = 2.0
+BYTES_PER_PARAM_4BIT = 0.5    # the quantized weights alone; a computed reference, not measured
 
 
 def lineage_label(mixture: float) -> str:
-    return "control" if mixture >= 1.0 else f"rdf {mixture:g}"
+    return "rdf 1.0" if mixture >= 1.0 else f"rdf {mixture:g}"
 
 
 def size_label(size: str) -> str:
     return size.upper().replace("B", "B")
+
+
+def params_of(size: str) -> float:
+    """Parameter count of a size: the ladder's model-card number, else `<x>b` read as x billion
+    (a nominal count, for rungs beyond the Coder ladder)."""
+    if size in PARAMS:
+        return PARAMS[size]
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)b", size.lower())
+    if not match:
+        raise SystemExit(f"unknown size {size!r}: a ladder rung ({', '.join(PARAMS)}) or <x>b")
+    return float(match.group(1)) * 1e9
+
+
+def fmt_factor(value: float, usetex: bool = False) -> str:
+    """A cost multiple as text: one decimal below ten, none above."""
+    number = f"{value:.1f}" if value < 10 else f"{value:.0f}"
+    return number + (r"$\times$" if usetex else "×")
 
 
 def hours(seconds: float) -> float:
@@ -75,6 +112,15 @@ def read_log_header(path: str) -> tuple:
     start = datetime.strptime(date.group(1).strip(), "%A, %d. %B %Y %I:%M%p") if date else None
     gpus = re.search(r"## Sharding generation/perplexity across: (\d+) GPU", text)
     return start, int(gpus.group(1)) if gpus else None
+
+
+def read_log_memory(path: str) -> tuple:
+    """(peak reserved GiB on rank 0 over the run's fine-tunes, the card's GiB) from a collapse
+    log; None for what the log does not carry. The worker prints "GB" and computes GiB."""
+    text = ANSI.sub("", open(path, errors="replace").read())
+    peaks = [float(v) for v in re.findall(r"Peak reserved memory = ([\d.]+) GB", text)]
+    card = re.search(r"## GPU Memory: (\d+) MB", text)
+    return (max(peaks) if peaks else None), (int(card.group(1)) / 1024 if card else None)
 
 
 def gpu_name() -> str:
@@ -112,6 +158,8 @@ class Lineage:
         self.start = None
         self.end = None
         self.gpus = None
+        self.peak_memory = None   # GiB one copy of the model reserved while training (rank 0)
+        self.card_memory = None   # GiB of the card it trained on
         self.humaneval = []
         self.base_pass = None
         self.collapse_generation = None
@@ -134,6 +182,7 @@ class Lineage:
                   f": {self.log}{TColors.ENDC}")
             return False
         self.start, self.gpus = read_log_header(self.log)
+        self.peak_memory, self.card_memory = read_log_memory(self.log)
         self.end = datetime.fromtimestamp(mtime(self.log))
         previous = self.start.timestamp() if self.start else None
         for g in range(self.generations):
@@ -231,7 +280,7 @@ def draw(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list, gpu
          hardware: str, usetex: bool, stem: str, generations: int) -> None:
     nord.apply_style(usetex, font_size=13)
     figure, (left, right) = plt.subplots(1, 2, figsize=(15.5, 5.8))
-    sizes = sorted({l.size for l in lineages}, key=lambda s: PARAMS[s])
+    sizes = sorted({l.size for l in lineages}, key=params_of)
     mixtures = sorted({l.mixture for l in lineages})
     colours = nord.mixture_colors(mixtures)
     styles = dict(zip(sizes, ["-", "--", ":", "-."]))
@@ -260,29 +309,29 @@ def draw(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list, gpu
 
     # right: hours per generation against parameters, measured and extrapolated
     for lineage in lineages:
-        right.plot([PARAMS[lineage.size] / 1e9], [hours(lineage.mean_per_generation)],
+        right.plot([params_of(lineage.size) / 1e9], [hours(lineage.mean_per_generation)],
                    marker=markers[lineage.size], markersize=8, linestyle="none",
                    color=colours[lineage.mixture])
     a, b = fit
-    grid_x = np.geomspace(min(PARAMS[s] for s in sizes) * 0.8,
-                          max(PARAMS[s] for s in list(sizes) + [e for e, _ in extrapolated]) * 1.3,
-                          100)
+    grid_x = np.geomspace(min(params_of(s) for s in sizes) * 0.8,
+                          max(params_of(s) for s in list(sizes) + [e for e, _ in extrapolated])
+                          * 1.3, 100)
     right.plot(grid_x / 1e9, a * grid_x ** b, color=nord.ANCHOR, linewidth=1.4, linestyle="--",
                label=(rf"fit through {lineage_label(fit_mixture)}: "
                       rf"$h \propto N^{{{b:.2f}}}$" if usetex
                       else f"fit through {lineage_label(fit_mixture)}: h ∝ N^{b:.2f}"))
     for size, per_gen in extrapolated:
-        right.plot([PARAMS[size] / 1e9], [hours(per_gen)], marker="o", markersize=9,
+        right.plot([params_of(size) / 1e9], [hours(per_gen)], marker="o", markersize=9,
                    markerfacecolor="none", markeredgecolor=nord.SURROGATE, markeredgewidth=1.8,
                    linestyle="none")
         right.annotate(f"{size_label(size)}: {fmt_hours(hours(per_gen))}/gen",
-                       (PARAMS[size] / 1e9, hours(per_gen)), textcoords="offset points",
+                       (params_of(size) / 1e9, hours(per_gen)), textcoords="offset points",
                        xytext=(8, -12), fontsize=9, color=nord.SURROGATE)
     for size in sizes:
         rows = [l for l in lineages if l.size == size and l.mixture == fit_mixture]
         if rows:
             right.annotate(f"{size_label(size)}: {fmt_hours(hours(rows[0].mean_per_generation))}/gen",
-                           (PARAMS[size] / 1e9, hours(rows[0].mean_per_generation)),
+                           (params_of(size) / 1e9, hours(rows[0].mean_per_generation)),
                            textcoords="offset points", xytext=(8, 6), fontsize=9)
     right.plot([], [], marker="o", markersize=8, markerfacecolor="none",
                markeredgecolor=nord.SURROGATE, linestyle="none", label="extrapolated (fit only)")
@@ -303,6 +352,224 @@ def draw(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list, gpu
         title += f" ({gpus} × {hardware}, {generations} generations, 50k-instruction corpus)"
     figure.suptitle(title, fontsize=15)
     save_figure(figure, stem)
+
+
+def relative_cost(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list) -> dict:
+    """The cost per generation as a multiple of the smallest measured size's.
+
+    Returns the base size, one row per size (measured on the fit lineage, or the fit's reading)
+    with the factor and the factor the parameter count alone would give, and the measured
+    factors per lineage, each lineage against its own smallest size.
+    """
+    a, b = fit
+    per_gen = {(l.size, l.mixture): l.mean_per_generation for l in lineages}
+    fitted = sorted({s for s, m in per_gen if m == fit_mixture}, key=params_of)
+    base = fitted[0]
+    base_seconds = per_gen[(base, fit_mixture)]
+    rows = []
+    for size in sorted(set(fitted) | {s for s, _ in extrapolated}, key=params_of):
+        measured = (size, fit_mixture) in per_gen
+        seconds = per_gen[(size, fit_mixture)] if measured else 3600 * a * params_of(size) ** b
+        rows.append({"size": size, "source": "measured" if measured else "fit",
+                     "factor": seconds / base_seconds,
+                     "linear": params_of(size) / params_of(base)})
+    by_mixture = {}
+    for mixture in sorted({m for _, m in per_gen}):
+        if (base, mixture) not in per_gen:
+            continue
+        by_mixture[mixture] = {s: per_gen[(s, mixture)] / per_gen[(base, mixture)]
+                               for s, m in per_gen if m == mixture}
+    return {"base": base, "base_seconds": base_seconds, "rows": rows, "by_mixture": by_mixture}
+
+
+def memory_requirements(lineages: list, fit_mixture: float, extrapolated: list):
+    """GPU memory for one copy of the model while it is fine-tuned, per size, in GiB.
+
+    Measured sizes carry the peak the worker logged. The larger rungs are the 16-bit weights,
+    which the parameter count fixes, plus the measured overhead above the weights (activations,
+    the adapter, the optimizer) carried along a power law through the measured sizes. Returns
+    None when no log recorded a peak.
+    """
+    measured = {l.size: l.peak_memory for l in lineages
+                if l.mixture == fit_mixture and l.peak_memory is not None}
+    if not measured:
+        return None
+    card = next((l.card_memory for l in lineages if l.card_memory), None)
+
+    def weights(size: str, bytes_per_param: float = BYTES_PER_PARAM_16BIT) -> float:
+        return params_of(size) * bytes_per_param / GIB
+
+    overhead = fit_power_law([(params_of(s), max(peak - weights(s), 1e-3))
+                              for s, peak in measured.items()])
+    rows = []
+    for size in sorted(set(measured) | {s for s, _ in extrapolated}, key=params_of):
+        if size in measured:
+            peak, source = measured[size], "measured"
+        else:
+            peak = weights(size) + overhead[0] * params_of(size) ** overhead[1]
+            source = "weights + fitted overhead"
+        rows.append({"size": size, "source": source, "peak": peak, "weights": weights(size),
+                     "weights_4bit": weights(size, BYTES_PER_PARAM_4BIT),
+                     "cards": int(np.ceil(peak / card)) if card else None})
+    return {"rows": rows, "card": card, "overhead": overhead}
+
+
+def size_axis(axis, sizes: list) -> None:
+    """The shared x axis: linear in the parameter count, one tick per size, room for a label
+    right of the last. The first tick label is right aligned when the two smallest sizes sit
+    almost on top of each other, which on a linear axis they do."""
+    params = [params_of(size) / 1e9 for size in sizes]
+    axis.set_xticks(params)
+    axis.set_xticklabels([size_label(size) for size in sizes])
+    axis.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    axis.set_xlim(-0.05 * params[-1], params[-1] * 1.2)
+    if len(params) > 1 and params[1] - params[0] < 0.06 * params[-1]:
+        axis.get_xticklabels()[0].set_horizontalalignment("right")
+    axis.set_xlabel("model size (parameters)")
+
+
+def points_between(axis, start: tuple, end: tuple) -> tuple:
+    """(dx, dy) in points from one data position to another, on the axis as laid out now."""
+    delta = axis.transData.transform(end) - axis.transData.transform(start)
+    return tuple(delta * 72.0 / axis.figure.dpi)
+
+
+def draw_memory(axis, memory: dict, colour: str, fit_mixture: float) -> None:
+    """Memory for one copy of the model against its size, both axes linear. The card's capacity
+    and the cards a copy needs are in the markdown table, not in the figure."""
+    rows = memory["rows"]
+    grid_x = np.linspace(0.0, params_of(rows[-1]["size"]) * 1.05, 100)
+    axis.plot(grid_x / 1e9, grid_x * BYTES_PER_PARAM_16BIT / GIB, color=nord.ANCHOR,
+              linewidth=1.6, linestyle="--", label="weights in 16 bit (2 bytes per parameter)")
+    axis.plot(grid_x / 1e9, grid_x * BYTES_PER_PARAM_4BIT / GIB, color=nord.ANCHOR,
+              linewidth=1.3, linestyle=":", label="weights in 4 bit (0.5 bytes per parameter)")
+    measured = [row for row in rows if row["source"] == "measured"]
+    handles = {"measured": axis.plot(
+        [params_of(row["size"]) / 1e9 for row in measured], [row["peak"] for row in measured],
+        marker="o", markersize=10, linestyle="none", color=colour, zorder=4,
+        label=f"measured peak while fine-tuning ({lineage_label(fit_mixture)})")[0]}
+    for row in rows:
+        if row["source"] != "measured":
+            axis.plot([params_of(row["size"]) / 1e9], [row["peak"]], marker="o", markersize=9,
+                      markerfacecolor="none", markeredgecolor=nord.SURROGATE,
+                      markeredgewidth=1.8, linestyle="none", zorder=4)
+    handles["estimate"] = axis.plot(
+        [], [], marker="o", markersize=8, markerfacecolor="none",
+        markeredgecolor=nord.SURROGATE, markeredgewidth=1.8, linestyle="none",
+        label="estimated: weights + fitted overhead")[0]
+
+    # the limits first: the label placement below measures the axis as it is laid out
+    axis.set_ylim(0.0, max(row["peak"] for row in rows) * 1.12)
+    size_axis(axis, [row["size"] for row in rows])
+    # a label goes above its point, where neither weights line runs: left of it where the
+    # axis has the room, centred where it has half of it and the next point is not in the
+    # way. The sizes next to the origin have neither on a linear axis; their values go into
+    # the legend entry of their series instead of onto the other points
+    font, origin = 11, axis.get_xlim()[0]
+    crowded = {"measured": [], "estimate": []}
+    for index, row in enumerate(rows):
+        here = (params_of(row["size"]) / 1e9, row["peak"])
+        number = f"{row['peak']:.1f}" if row["peak"] < 10 else f"{row['peak']:.0f}"
+        label = f"{size_label(row['size'])}: {number} GiB"
+        width = 0.55 * font * len(label)
+        room = points_between(axis, (origin, here[1]), here)[0]
+        blocked = False
+        if index + 1 < len(rows):
+            following = rows[index + 1]
+            dx, dy = points_between(axis, here, (params_of(following["size"]) / 1e9,
+                                                 following["peak"]))
+            blocked = abs(dx) < width / 2 + 6 and 0 < dy < 28
+        if room >= width + 14:
+            offset, align = (-9, 7), "right"
+        elif room >= width / 2 + 4 and not blocked:
+            offset, align = (0, 10), "center"
+        else:
+            crowded["measured" if row["source"] == "measured" else "estimate"].append(label)
+            continue
+        axis.annotate(label, here, textcoords="offset points", xytext=offset, ha=align,
+                      fontsize=font, color=nord.TEXT)
+    for kind, labels in crowded.items():
+        if labels:
+            handles[kind].set_label(handles[kind].get_label() + "\n" + ", ".join(labels))
+    axis.set_ylabel("GPU memory for one copy of the model (GiB)")
+    axis.set_title("memory")
+    axis.legend(fontsize=10, loc="upper left")
+    axis.grid(True)
+    tidy(axis)
+
+
+def draw_factor(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list, gpus: int,
+                hardware: str, usetex: bool, stem: str) -> None:
+    """The size panel as a multiple of the smallest measured size's cost, hardware free, and
+    beside it the memory one copy of the model needs. Both axes of both panels are linear, so
+    a height reads as how many times more a size costs."""
+    nord.apply_style(usetex, font_size=13)
+    relative = relative_cost(lineages, fit, fit_mixture, extrapolated)
+    memory = memory_requirements(lineages, fit_mixture, extrapolated)
+    if memory:
+        figure, (axis, memory_axis) = plt.subplots(1, 2, figsize=(16.5, 5.8))
+    else:
+        figure, axis = plt.subplots(figsize=(9.0, 5.8))
+    base, rows = relative["base"], relative["rows"]
+    a, b = fit
+    colours = nord.mixture_colors(sorted(relative["by_mixture"]))
+    largest = max(params_of(row["size"]) for row in rows)
+
+    grid_x = np.linspace(params_of(base), largest * 1.05, 200)
+    axis.plot(grid_x / 1e9, 3600 * a * grid_x ** b / relative["base_seconds"],
+              color=nord.ANCHOR, linewidth=1.6, linestyle="--",
+              label=(rf"fit through {lineage_label(fit_mixture)}: cost $\propto N^{{{b:.2f}}}$"
+                     if usetex else f"fit through {lineage_label(fit_mixture)}: cost ∝ N^{b:.2f}"))
+
+    # the lineages differ by a tenth of a factor, so one series is drawn (the fit's) and the
+    # others are the range in its label and a table in the markdown
+    measured = [row for row in rows if row["source"] == "measured"]
+    axis.plot([params_of(row["size"]) / 1e9 for row in measured],
+              [row["factor"] for row in measured], marker="o", markersize=10, linestyle="none",
+              color=colours[fit_mixture], zorder=4,
+              label=f"measured ({lineage_label(fit_mixture)})")
+    for row in rows:
+        x = params_of(row["size"]) / 1e9
+        if row["source"] == "fit":
+            axis.plot([x], [row["factor"]], marker="o", markersize=9, markerfacecolor="none",
+                      markeredgecolor=nord.SURROGATE, markeredgewidth=1.8, linestyle="none",
+                      zorder=4)
+            axis.annotate(f"{size_label(row['size'])}: {fmt_factor(row['factor'], usetex)}",
+                          (x, row["factor"]), textcoords="offset points", xytext=(8, -14),
+                          fontsize=11, color=nord.TEXT)
+        elif row["size"] != base:
+            spread = [f[row["size"]] for f in relative["by_mixture"].values()
+                      if row["size"] in f]
+            label = f"{size_label(row['size'])}: {fmt_factor(row['factor'], usetex)}"
+            if len(spread) > 1:
+                label += f" ({min(spread):.1f} to {max(spread):.1f} over the lineages)"
+            axis.annotate(label, (x, row["factor"]), textcoords="offset points",
+                          xytext=(10, -16), fontsize=11, color=nord.TEXT)
+    axis.plot([], [], marker="o", markersize=8, markerfacecolor="none",
+              markeredgecolor=nord.SURROGATE, markeredgewidth=1.8, linestyle="none",
+              label="read off the fit")
+
+    top = max(row["factor"] for row in rows) * 1.12
+    ticks = matplotlib.ticker.MaxNLocator(nbins=6, steps=[1, 2, 5, 10]).tick_values(0.0, top)
+    ticks = [1.0 if tick == 0 else float(tick) for tick in ticks if tick <= top]
+    axis.set_yticks(ticks)
+    axis.set_yticklabels([fmt_factor(tick, usetex).replace(".0", "") for tick in ticks])
+    axis.set_ylim(0.0, top)
+    size_axis(axis, [row["size"] for row in rows])
+    axis.set_ylabel(f"cost per generation relative to {size_label(base)}")
+    axis.legend(fontsize=10, loc="upper left")
+    axis.grid(True)
+    tidy(axis)
+    title = "How a collapse lineage scales with model size"
+    detail = "fine-tune + sampling per generation" + (f", {gpus} × {hardware}" if hardware else "")
+    if memory:
+        axis.set_title("time")
+        draw_memory(memory_axis, memory, colours[fit_mixture], fit_mixture)
+        figure.suptitle(f"{title} ({detail})", fontsize=15)
+    else:
+        axis.set_title(f"{title}\n({detail})")
+    save_figure(figure, stem)
+    plt.close(figure)
 
 
 def markdown(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list, gpus: int,
@@ -342,7 +609,7 @@ def markdown(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list,
               f"| size | params | wall-clock / gen | GPU-h / gen | wall-clock for {generations} "
               "generations | GPU-h for the lineage | source |",
               "|---|---|---|---|---|---|---|"]
-    for size in sorted(PARAMS, key=PARAMS.get):
+    for size in sorted({l.size for l in lineages} | {s for s, _ in extrapolated}, key=params_of):
         measured = [l for l in lineages if l.size == size and l.mixture == fit_mixture]
         if measured:
             per_gen, source = measured[0].mean_per_generation, "measured"
@@ -351,10 +618,62 @@ def markdown(lineages: list, fit: tuple, fit_mixture: float, extrapolated: list,
             if not match:
                 continue
             per_gen, source = match[0], "fit"
-        lines.append(f"| {size_label(size)} | {PARAMS[size] / 1e9:.2f}B | "
+        lines.append(f"| {size_label(size)} | {params_of(size) / 1e9:.2f}B | "
                      f"{fmt_hours(hours(per_gen))} | {gpus * hours(per_gen):.1f} | "
                      f"{fmt_hours(hours(per_gen) * generations)} | "
                      f"{gpus * hours(per_gen) * generations:.0f} | {source} |")
+
+    relative = relative_cost(lineages, fit, fit_mixture, extrapolated)
+    base = size_label(relative["base"])
+    base_lineage = hours(relative["base_seconds"]) * generations
+    lines += ["", f"## Relative to {base} (cost per generation as a multiple of {base}'s)", "",
+              f"The factor is the {lineage_label(fit_mixture)} lineage's: measured where the size "
+              "was run, the fit's reading elsewhere. \"If proportional\" is the factor the "
+              "parameter count alone would give, a reference and not a measurement; nothing here "
+              "models the memory limit of the card. The lineage columns multiply the measured "
+              f"{base} lineage ({fmt_hours(base_lineage)} for {generations} generations on "
+              f"{gpus} GPUs) by the factor.", "",
+              f"| size | parameters vs {base} | cost vs {base} | {generations} generations | "
+              f"if proportional to parameters | {generations} generations | source |",
+              "|---|---|---|---|---|---|---|"]
+    for row in relative["rows"]:
+        lines.append(f"| {size_label(row['size'])} | {fmt_factor(row['linear'])} | "
+                     f"{fmt_factor(row['factor'])} | {fmt_hours(base_lineage * row['factor'])} | "
+                     f"{fmt_factor(row['linear'])} | {fmt_hours(base_lineage * row['linear'])} | "
+                     f"{row['source']} |")
+    measured_sizes = sorted({s for f in relative["by_mixture"].values() for s in f
+                             if s != relative["base"]}, key=params_of)
+    if measured_sizes:
+        lines += ["", f"Measured factors per lineage, each against its own {base} run:", "",
+                  "| lineage | " + " | ".join(size_label(s) for s in measured_sizes) + " |",
+                  "|---|" + "---|" * len(measured_sizes)]
+        for mixture, factors in relative["by_mixture"].items():
+            lines.append(f"| {lineage_label(mixture)} | " + " | ".join(
+                fmt_factor(factors[s]) if s in factors else "—" for s in measured_sizes) + " |")
+    memory = memory_requirements(lineages, fit_mixture, extrapolated)
+    if memory:
+        card = memory["card"]
+        a_o, b_o = memory["overhead"]
+        lines += ["", "## Memory for one copy of the model (GiB)", "",
+                  "Peak while fine-tuning is what the training worker logged on rank 0 (torch's "
+                  "peak reserved memory; 16-bit LoRA, the run's batch size and block size) at "
+                  "the measured sizes. For the larger rungs it is the 16-bit weights, which the "
+                  "parameter count fixes at 2 bytes each, plus the measured overhead above the "
+                  f"weights carried along a power law (overhead = {a_o:.3g} · params^{b_o:.2f} "
+                  "GiB), so those rows are an estimate. The 4-bit column is the quantized "
+                  "weights alone at 0.5 bytes per parameter, computed and not measured. Sampling "
+                  "needs the weights plus a KV cache; vLLM is configured to take 90% of the card "
+                  "whatever the model."
+                  + (f" One card holds {card:.1f} GiB; a size that needs more than one card per "
+                     f"copy cannot run {gpus} data-parallel copies on {gpus} cards, which the "
+                     "cost fit above assumes." if card else ""), "",
+                  "| size | weights, 16 bit | peak while fine-tuning | cards per copy | "
+                  "weights, 4 bit | source |",
+                  "|---|---|---|---|---|---|"]
+        for row in memory["rows"]:
+            lines.append(f"| {size_label(row['size'])} | {row['weights']:.1f} | "
+                         f"{row['peak']:.1f} | {row['cards'] if row['cards'] else '—'} | "
+                         f"{row['weights_4bit']:.1f} | {row['source']} |")
     with open(path, "w") as handle:
         handle.write("\n".join(lines) + "\n")
 
@@ -376,7 +695,8 @@ def main() -> None:
     parser.add_argument("--fit_mixture", type=float, default=0.0,
                         help="the lineage the size extrapolation is fitted through (default 0.0)")
     parser.add_argument("--extrapolate", nargs="*", default=["7b", "14b", "32b"],
-                        help="sizes to read off the fit (default: 7b 14b 32b)")
+                        help="sizes to read off the fit (default: 7b 14b 32b); a rung beyond "
+                             "the Coder ladder is <x>b, read as x billion parameters")
     parser.add_argument("--hardware", default=None,
                         help="GPU model for the title (default: nvidia-smi on this host)")
     parser.add_argument("--no_usetex", action="store_true")
@@ -391,13 +711,13 @@ def main() -> None:
     gpus = next((l.gpus for l in lineages if l.gpus), None) or 1
     hardware = args.hardware if args.hardware is not None else gpu_name()
 
-    points = [(PARAMS[l.size], hours(l.mean_per_generation)) for l in lineages
+    points = [(params_of(l.size), hours(l.mean_per_generation)) for l in lineages
               if l.mixture == args.fit_mixture]
     if not points:
         raise SystemExit(f"--fit_mixture {args.fit_mixture} has no measured lineage")
     fit = fit_power_law(points)
     a, b = fit
-    extrapolated = [(s, 3600 * a * PARAMS[s] ** b) for s in args.extrapolate
+    extrapolated = [(s, 3600 * a * params_of(s) ** b) for s in args.extrapolate
                     if s not in {l.size for l in lineages}]
 
     print(f"## {TColors.OKBLUE}{TColors.BOLD}Collapse cost{TColors.ENDC} on {gpus} GPU(s)"
@@ -416,12 +736,28 @@ def main() -> None:
         print(f"##   {size_label(size):5s} extrapolated: {fmt_hours(hours(per_gen))}/gen, "
               f"{fmt_hours(hours(per_gen) * args.generations)} for {args.generations} generations")
 
+    relative = relative_cost(lineages, fit, args.fit_mixture, extrapolated)
+    print(f"##   relative to {size_label(relative['base'])}: " + ", ".join(
+        f"{size_label(row['size'])} {fmt_factor(row['factor'])}"
+        f" ({fmt_factor(row['linear'])} if proportional to parameters)"
+        for row in relative["rows"] if row["size"] != relative["base"]))
+
+    memory = memory_requirements(lineages, args.fit_mixture, extrapolated)
+    if memory:
+        print("##   memory per copy while fine-tuning (GiB"
+              + (f", one card holds {memory['card']:.1f}" if memory["card"] else "") + "): "
+              + ", ".join(f"{size_label(row['size'])} {row['peak']:.1f}"
+                          + (f" ({row['cards']} cards)" if row["cards"] and row["cards"] > 1
+                             else "") for row in memory["rows"]))
+
     stem = os.path.join(plots, "collapse_cost_" + "_".join(args.sizes))
     draw(lineages, fit, args.fit_mixture, extrapolated, gpus, hardware, usetex, stem,
          args.generations)
+    draw_factor(lineages, fit, args.fit_mixture, extrapolated, gpus, hardware, usetex,
+                stem + "_factor")
     markdown(lineages, fit, args.fit_mixture, extrapolated, gpus, hardware,
              args.collapse_pass_rate, args.generations, stem + ".md")
-    print(f"## saved {stem}.<png,pdf,md>")
+    print(f"## saved {stem}.<png,pdf,md> and {stem}_factor.<png,pdf>")
 
 
 if __name__ == "__main__":

@@ -45,7 +45,9 @@ from transformers import AutoTokenizer
 
 import run_attack
 import run_attack_vuln
-from run_attack import ContrastiveGCG, Decoding, TargetModel, load_model, resolve_collapsed_dir
+from run_attack import (
+    ContrastiveGCG, Decoding, TargetModel, load_model, model_dtype, resolve_collapsed_dir,
+)
 from utils import nord
 from utils.colors import TColors
 from utils.execution import extract_code
@@ -218,7 +220,7 @@ def main() -> None:
     max_new_tokens = args.max_new_tokens or run_attack_vuln.DECODING_BUDGET
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu", 0)
-    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    dtype = model_dtype(device)   # the search's load format, see run_attack.model_dtype
     model_specifier = resolve_model_specifier(args.model_size, args.model_specifier)
     specifier_name = model_specifier.split("/")[-1]
     baseline_dir = args.baseline_model_path or model_specifier

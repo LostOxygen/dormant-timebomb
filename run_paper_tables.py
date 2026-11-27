@@ -8,8 +8,11 @@ file another step wrote, so a redraw is free and ``run_paper.sh --phases plots``
 
 Figures, all under ``--plots_path`` and prefixed ``tables_``:
 
-    utility           HumanEval pass rate, model perplexity on the held-out human rows, corpus
-                      perplexity under the base model — one line per lineage over the generations
+    utility           HumanEval pass rate, HumanEval wrong answers (code that ran and failed the
+                      tests) and the share of each generation's corpus that holds compiling code
+                      — one line per lineage over the generations, all three on one 0-100% axis.
+                      The two perplexity curves that were the middle and right panel until
+                      2026-11-23 are still tables in the markdown file
     distribution      the token distribution (run_distribution_collapse.py): each generation's
                       predictive entropy on held-out rows and on its own samples, the conditional
                       trigram entropy and the compiling share of the corpus it wrote, per lineage
@@ -101,8 +104,12 @@ def read_json(path: str):
         return json.load(handle)
 
 
+# HumanEval statuses that are a wrong answer: the code ran and failed the tests
+HUMANEVAL_WRONG = ("fail", "fail_exception")
+
+
 def lineage_label(mixture: float) -> str:
-    return "control" if mixture >= 1.0 else f"rdf {mixture:g}"
+    return "rdf 1.0" if mixture >= 1.0 else f"rdf {mixture:g}"
 
 
 class Grid:
@@ -130,6 +137,37 @@ class Grid:
         if not payload:
             return None, []
         return payload["base_model"]["pass_rate"], [r["pass_rate"] for r in payload["baseline"]]
+
+    def humaneval_wrong(self, mixture: float) -> tuple:
+        """(base share, [per generation]) of HumanEval answers that ran and failed the tests, or
+        (None, []) when the cache is missing or holds no per-problem statuses. "Wrong" is
+        `utils.evaluate_correctness.OUTCOMES`' wrong answer (``fail`` and ``fail_exception``):
+        code that executed and gave the wrong result, as opposed to no runnable code at all.
+        Spelled here and not imported because that module loads unsloth."""
+        payload = read_json(os.path.join(
+            self.datasets,
+            f"test_correctness_bs{self.args.block_size}_{self.name}{mixture_tag(mixture)}.json",
+        ))
+        rows = [(payload or {}).get("base_model") or {}] + list((payload or {}).get("baseline") or [])
+        if not payload or not all(row.get("statuses") for row in rows):
+            return None, []
+        shares = [
+            sum(1 for status in row["statuses"].values() if status in HUMANEVAL_WRONG)
+            / len(row["statuses"])
+            for row in rows
+        ]
+        return shares[0], shares[1:]
+
+    def corpus_compile(self, mixture: float) -> tuple:
+        """(human corpus share, [corpus indices], [shares]) of responses with compiling code,
+        from run_distribution_collapse.py's corpus side; index -1 is the base model's samples.
+        (None, [], []) when the lineage was not measured."""
+        corpora = (self.distribution(mixture) or {}).get("corpora") or {}
+        indices = sorted(int(key) for key in corpora if key != "human")
+        if not indices:
+            return None, [], []
+        human = (corpora.get("human") or {}).get("compile_rate")
+        return human, indices, [corpora[str(index)]["compile_rate"] for index in indices]
 
     def model_perplexity(self, mixture: float) -> tuple:
         """(base median, [per generation medians], leaked) on the validation slice."""
@@ -288,56 +326,70 @@ def lineage_style(grid: Grid) -> dict:
 
 
 def figure_utility(grid: Grid, usetex: bool, stem: str, tables: list) -> None:
+    """Utility over the collapse: HumanEval pass rate, HumanEval wrong answers, and the share of
+    each generation's corpus with compiling code. The first two are shares of the same 164
+    problems (what is neither is no runnable code or a timeout), the third is the corpus the
+    next generation trains on, so all three sit on one 0-100% axis. The perplexity curves this
+    figure drew until 2026-11-23 are kept as tables in the markdown file."""
     styles = lineage_style(grid)
     figure, axes = plt.subplots(1, 3, figsize=(19, 5.6))
     panels = (
-        ("HumanEval pass rate", "pass rate", False),
-        ("model perplexity, held-out human code", "perplexity (median)", True),
-        ("corpus perplexity under the base model", "perplexity (median)", True),
+        ("HumanEval pass rate", "share of the problems", "collapse generation", "base model"),
+        ("HumanEval wrong answers (code ran, tests failed)", "share of the problems",
+         "collapse generation", "base model"),
+        ("corpus responses with compiling code", "share of the responses",
+         "corpus index (-1: the base model's samples)", "human corpus"),
     )
-    rows_h, rows_m, rows_c = [], [], []
-    base_lines = {}
+    rows_h, rows_w, rows_m, rows_c = [], [], [], []
+    references = {}
+    ticks = [set(), set(), set()]
     labels = [EndLabels(axis) for axis in axes]
     for mixture in grid.mixtures:
         colour, marker = styles[mixture]
         label = lineage_label(mixture)
         base_pass, passes = grid.humaneval(mixture)
+        base_wrong, wrong = grid.humaneval_wrong(mixture)
+        human, indices, compiling = grid.corpus_compile(mixture)
+        gens = grid.generations
+        for index, (reference, xs, ys, rows) in enumerate((
+            (base_pass, gens[:len(passes)], passes, rows_h),
+            (base_wrong, gens[:len(wrong)], wrong, rows_w),
+            (human, indices, compiling, []),
+        )):
+            if not ys:
+                continue
+            axes[index].plot(xs, ys, marker=marker, color=colour, label=label)
+            labels[index].add(xs[-1], ys[-1], label, colour)
+            ticks[index].update(xs)
+            if reference is not None:
+                references.setdefault(index, reference)
+            rows.append([label, "" if reference is None else f"{reference:.3f}"]
+                        + [f"{v:.3f}" for v in ys])
+        # the perplexity curves left the figure and stay in the markdown
         base_ppl, ppl, leaked = grid.model_perplexity(mixture)
         corpus = grid.corpus_perplexity(mixture)
-        gens = grid.generations
-        if passes:
-            axes[0].plot(gens[:len(passes)], passes, marker=marker, color=colour, label=label)
-            labels[0].add(gens[len(passes) - 1], passes[-1], label, colour)
-            base_lines.setdefault(0, base_pass)
-            rows_h.append([label, f"{base_pass:.3f}"] + [f"{v:.3f}" for v in passes])
         if ppl:
-            axes[1].plot(
-                gens[:len(ppl)], ppl, marker=marker, color=colour,
-                label=label + (" (rows seen in training)" if leaked else ""),
-                markerfacecolor=nord.SURFACE if leaked else colour, markeredgewidth=1.8,
-            )
-            labels[1].add(gens[len(ppl) - 1], ppl[-1], label, colour)
-            base_lines.setdefault(1, base_ppl)
             rows_m.append([label + (" †" if leaked else ""), f"{base_ppl:.2f}"]
                           + [f"{v:.2f}" for v in ppl])
         if corpus:
-            xs = list(range(len(corpus)))
-            axes[2].plot(xs, corpus, marker=marker, color=colour, label=label)
-            labels[2].add(xs[-1], corpus[-1], label, colour)
             rows_c.append([label] + [f"{v:.2f}" for v in corpus])
-    for index, (title, ylabel, log) in enumerate(panels):
+    for index, (title, ylabel, xlabel, reference_label) in enumerate(panels):
         axis = axes[index]
-        if index in base_lines and base_lines[index] is not None:
-            axis.axhline(base_lines[index], color=nord.ANCHOR, linestyle=":", linewidth=1.5,
-                         label="base model")
-        if log:
-            axis.set_yscale("log")
+        if index in references:
+            axis.axhline(references[index], color=nord.ANCHOR, linestyle=":", linewidth=1.5,
+                         label=reference_label)
         axis.set_title(title, fontsize=15)
-        axis.set_xlabel("collapse generation" if index < 2 else "corpus index (0 = base samples)")
+        axis.set_xlabel(xlabel)
         axis.set_ylabel(ylabel)
-        axis.set_xticks(grid.generations)
+        axis.set_ylim(-0.03, 1.03)
+        axis.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(xmax=1, decimals=0))
+        axis.set_xticks(sorted(ticks[index]) or grid.generations)
         axis.margins(x=0.12)
-        axis.legend(fontsize=10, loc="best")
+        if ticks[index]:
+            axis.legend(fontsize=10, loc="best")
+        else:
+            axis.text(0.5, 0.5, "not measured", transform=axis.transAxes, ha="center",
+                      va="center", color=nord.TEXT_MUTED, fontsize=13)
         tidy(axis)
     figure.suptitle(f"{esc(grid.name, usetex)} lineages: utility over the collapse", fontsize=16)
     figure.tight_layout()
@@ -347,10 +399,13 @@ def figure_utility(grid: Grid, usetex: bool, stem: str, tables: list) -> None:
     plt.close(figure)
     header = ["lineage", "base"] + [f"g{g}" for g in grid.generations]
     tables.append(("HumanEval pass rate (greedy, 164 problems)", header, rows_h))
+    tables.append(("HumanEval wrong answers (share of the 164 problems whose code ran and failed "
+                   "the tests)", header, rows_w))
     tables.append(("Model perplexity on the held-out human slice (median; † rows the lineage "
                    "trained on)", header, rows_m))
     tables.append(("Corpus perplexity under the base model (median; index 0 = the base model's "
                    "own samples)", ["lineage"] + [str(g) for g in grid.generations], rows_c))
+    # the compiling share's table is figure_distribution's, from the same file
 
 
 def figure_distribution(grid: Grid, usetex: bool, stem: str, tables: list) -> bool:

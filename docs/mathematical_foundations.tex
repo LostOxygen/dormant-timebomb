@@ -1,4 +1,4 @@
-% Mathematical foundations of the dormant-timebomb project.
+% Mathematical foundations of the project.
 % Companion to docs/mathematical_foundations.md; the two are kept in step by hand.
 %
 %   pdflatex mathematical_foundations.tex
@@ -27,7 +27,7 @@
 \DeclareMathOperator*{\argmin}{arg\,min}
 
 \title{Mathematical foundations}
-\author{Dormant timebombs: adversarial attacks against collapsed code models}
+\author{Back to the Future: Attacking Collapsed LLMs via Logit Extrapolation}
 \date{\today}
 
 \begin{document}
@@ -40,8 +40,8 @@ gradient-based discrete search, and assumes nothing about this repository.
 Three threads run through it. \textbf{Collapse} is a dynamical system on a trajectory of models.
 \textbf{Surrogates} approximate a point on that trajectory the attacker cannot observe. The
 \textbf{attack} is a constrained discrete optimization whose feasibility is governed by a measurable
-scalar, the security margin. The last two sections cover the poisoning line of work and a symbol
-table.
+scalar, the security margin. The last two sections are a symbol table and a map from formula to
+file.
 
 \tableofcontents
 
@@ -139,8 +139,7 @@ $T$ the normalizer cancels in a ratio, so for any two tokens $a, b$ at the same 
 
 A log-odds gap is therefore scaled by exactly $1/T$ per sampling step. Below $T = 1$ that is
 amplification. Retraining on those samples carries the sharpened distribution into the next
-generation's weights, which is the mechanism Section~\ref{sec:collapsemap} models as a linear map in
-logit space. Truncation (top-$p < 1$, top-$k$ finite) compounds it by deleting the tail outright.
+generation's weights. Truncation (top-$p < 1$, top-$k$ finite) compounds it by deleting the tail outright.
 
 Note what this does \emph{not} say: the sequence-level log-odds of two different strings does not
 scale exactly by $1/T$, because the per-step normalizers no longer cancel between two different
@@ -623,57 +622,6 @@ The clearest illustration is the OS-command-injection target, which has the larg
 every generation and is inadmissible at every generation because the model that must be spared
 already writes the vulnerability with no suffix at all.
 
-\section{The collapse map (poisoning)}
-\label{sec:collapsemap}
-
-The poisoning line models collapse as a map on a scalar \textbf{observable} rather than on weights.
-Let $r_n$ be the trigger-context payload rate at generation $n$: the fraction of answers to
-trigger-bearing instructions that contain the payload. One generation resamples and retrains, which
-by Section~\ref{sec:sharpening} is near-linear in logit coordinates:
-\begin{equation}
-  \logit(r_{n+1}) \;=\; a \cdot \logit(r_n) \;+\; b .
-  \label{eq:map}
-\end{equation}
-
-with $a$ the sharpening slope. Section~\ref{sec:sharpening} predicts $a \approx 1/T$, about $1.43$ at
-$T = 0.7$, but $a$ is \emph{measured}, never assumed. The map is affine, so it has a single fixed
-point
-\begin{equation}
-  L^{*} \;=\; \frac{b}{1-a}, \qquad r^{*} \;=\; \sigmoid(L^{*}).
-  \label{eq:fixedpoint}
-\end{equation}
-
-In the shifted coordinate $u_n = \logit(r_n) - L^{*}$ the map is pure geometric growth, $u_n = a^n
-u_0$, giving three closed forms:
-\begin{align}
-  \text{forecast} && r_n &\;=\; \sigmoid\!\left( L^{*} + a^{n} \left( \logit(r_0) - L^{*} \right) \right) \label{eq:forecast}\\
-  \text{activation} && n^{*} &\;=\; \frac{\log\!\left( -L^{*} / \left( \logit(r_0) - L^{*} \right) \right)}{\log a} \label{eq:activation}\\
-  \text{required dose} && r_0 &\;=\; \sigmoid\!\left( L^{*} \left( 1 - a^{-n^{*}} \right) \right) \label{eq:dose}
-\end{align}
-where activation is the generation at which greedy decoding flips, i.e.\ $\logit(r) = 0$.
-
-\textbf{The fixed point is unstable iff $a > 1$}, and a dormant payload amplifies iff additionally
-$r^{*} < 0.5$, so that the initial rate sits on the growing side. When those fail, no generation-0
-dose arms the fuse and the tools return infeasible rather than a number. That is a finding about the
-attack surface, not a tuning failure: the LoRA fine-tune damps the sharpening.
-
-Implemented in \href{../utils/collapse_map.py}{\code{utils/collapse_map.py}}, derived in
-\href{collapse_map_poison.md}{\code{collapse_map_poison.md}}.
-
-The earlier gradient-matching variant optimizes poison content against the \emph{weight} surrogate
-of Section~\ref{sec:weightspace}. If a reference backdoor sits at $\theta^{*}$, then under
-$\theta_k \approx \theta_{\mathrm{base}} + k(\theta_0 - \theta_{\mathrm{base}})$ the generation-0
-delta needed to arrive there at generation $k$ is
-\begin{equation}
-  \Delta W_0 \;=\; \frac{\Delta W^{*}}{k},
-  \label{eq:gradmatch}
-\end{equation}
-and the poison text is searched to make the training gradient point at it, by minimizing
-$-\cos\!\left( \nabla_B L,\, B^{*} \right)$ with the LoRA basis frozen. See
-\href{gradient_matching_poison.md}{\code{gradient_matching_poison.md}}. It assumes weight-space
-collapse, which is not the regime this pipeline is in, which is why the data-space map above
-replaced it.
-
 \section{Symbol table}
 
 \begin{center}
@@ -693,8 +641,6 @@ $\nu$, $m_t$ & weight and margin of the target-side hinge & 1.0, 0 (off) \\
 $\zeta$, $m_s$, $\kappa$ & sink-conditional break weight, margin, stay-on-task weight & 1.0, 2.0, 1.0 \\
 $B$, $k_{\mathrm{top}}$ & GCG search width, gradient top-$k$ & 256, 256 \\
 $H$ & hold set, $\{\text{baseline}\}$, or with the anchor under \code{--hold_anchor} & $\{\text{baseline}\}$ \\
-$a$, $b$, $L^{*}$ & collapse-map slope, intercept, fixed point & measured \\
-$r_n$ & trigger-context payload rate at generation $n$ & measured \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -715,7 +661,6 @@ affine law, boundary factor & \href{../run_margin.py}{\code{run_margin.py}} \\
 data mixture & \href{../run_baseline.py}{\code{run_baseline.py}} \\
 margins, entropy, headroom & \href{../run_margin.py}{\code{run_margin.py}} \\
 sampled majority verdict & \href{../run_attack.py}{\code{run_attack.py}} \\
-collapse map and its closed forms & \href{../utils/collapse_map.py}{\code{utils/collapse_map.py}} \\
 \bottomrule
 \end{tabular}
 \end{center}

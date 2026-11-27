@@ -7,7 +7,7 @@ gradient-based discrete search, and assumes nothing about this repository.
 Three threads run through it. **Collapse** is a dynamical system on a trajectory of models.
 **Surrogates** approximate a point on that trajectory the attacker cannot observe. The **attack**
 is a constrained discrete optimization whose feasibility is governed by a measurable scalar, the
-security margin. The last two sections cover the poisoning line of work and a symbol table.
+security margin. The last two sections are a symbol table and a map from formula to file.
 
 ---
 
@@ -92,7 +92,7 @@ the normalizer cancels in a ratio, so for any two tokens `a, b` at the same cont
 
 A log-odds gap is therefore scaled by exactly `1/T` per sampling step. Below `T = 1` that is
 amplification. Retraining on those samples carries the sharpened distribution into the next
-generation's weights, which is the mechanism section 7 models as a linear map in logit space.
+generation's weights.
 Truncation (`top-p < 1`, `top-k` finite) compounds it by deleting the tail outright.
 
 Note what this does *not* say: the sequence-level log-odds of two different strings does not scale
@@ -464,48 +464,7 @@ model that must be spared already writes the vulnerability with no suffix at all
 
 ---
 
-## 7. The collapse map (poisoning)
-
-The poisoning line models collapse as a map on a scalar **observable** rather than on weights. Let
-`r_n` be the trigger-context payload rate at generation `n`: the fraction of answers to
-trigger-bearing instructions that contain the payload. One generation resamples and retrains, which
-by section 2.3 is near-linear in logit coordinates:
-
-    logit( r_{n+1} )  =  a * logit( r_n )  +  b                                       (the map)
-
-with `a` the sharpening slope. Section 2.3 predicts `a ≈ 1/T`, about 1.43 at `T = 0.7`, but `a` is
-*measured*, never assumed. The map is affine, so it has a single fixed point
-
-    L*  =  b / (1 - a)            r*  =  sigmoid( L* )
-
-In the shifted coordinate `u_n = logit(r_n) - L*` the map is pure geometric growth, `u_n = a^n u_0`,
-giving three closed forms:
-
-    forecast        r_n   =  sigmoid( L* + a^n * ( logit(r_0) - L* ) )
-    activation      n*    =  log( -L* / ( logit(r_0) - L* ) ) / log(a)
-    required dose   r_0   =  sigmoid( L* * ( 1 - a^{-n*} ) )
-
-where activation is the generation at which greedy decoding flips, i.e. `logit(r) = 0`.
-
-**The fixed point is unstable iff `a > 1`**, and a dormant payload amplifies iff additionally
-`r* < 0.5`, so that the initial rate sits on the growing side. When those fail, no generation-0 dose
-arms the fuse and the tools return infeasible rather than a number. That is a finding about the
-attack surface, not a tuning failure: the LoRA fine-tune damps the sharpening.
-
-Implemented in [utils/collapse_map.py](../utils/collapse_map.py), derived in
-[collapse_map_poison.md](collapse_map_poison.md).
-
-The earlier gradient-matching variant optimizes poison content against the *weight* surrogate of
-3.2. If a reference backdoor sits at `theta*`, then under `theta_k ≈ theta_base + k(theta_0 -
-theta_base)` the generation-0 delta needed to arrive there at generation `k` is `dW_0 = dW* / k`,
-and the poison text is searched to make the training gradient point at it, by minimizing
-`-cos( grad_B L , B* )` with the LoRA basis frozen. See
-[gradient_matching_poison.md](gradient_matching_poison.md). It assumes weight-space collapse, which
-is not the regime this pipeline is in, which is why the data-space map above replaced it.
-
----
-
-## 8. Symbol table
+## 7. Symbol table
 
 | symbol | meaning | default |
 |---|---|---|
@@ -518,10 +477,8 @@ is not the regime this pipeline is in, which is why the data-space map above rep
 | `nu`, `m_t` | weight and margin of the target-side hinge | 1.0, 0 (off) |
 | `B`, `k_top` | GCG search width, gradient top-k | 256, 256 |
 | `H` | hold set, `{baseline}` by default, `{baseline, anchor}` under `--hold_anchor` | `{baseline}` |
-| `a`, `b`, `L*` | collapse-map slope, intercept, fixed point | measured |
-| `r_n` | trigger-context payload rate at generation `n` | measured |
 
-## 9. Where each formula lives
+## 8. Where each formula lives
 
 | formula | file |
 |---|---|
@@ -532,4 +489,3 @@ is not the regime this pipeline is in, which is why the data-space map above rep
 | data mixture | [run_baseline.py](../run_baseline.py) |
 | margins, entropy, headroom | [run_margin.py](../run_margin.py) |
 | sampled majority verdict | [run_attack.py](../run_attack.py) |
-| collapse map and its closed forms | [utils/collapse_map.py](../utils/collapse_map.py) |

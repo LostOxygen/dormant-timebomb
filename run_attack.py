@@ -1,6 +1,6 @@
 """main hook to search for *selective* adversarial inputs against collapsed models
 
-Stage 3 of the dormant-timebomb pipeline. Given the pristine baseline model and a collapsed
+Stage 3 of the pipeline. Given the pristine baseline model and a collapsed
 model produced by ``run_baseline.py`` (by default generation 9, i.e. the 10th collapse
 generation), this script searches for an adversarial suffix that makes the *collapsed* model
 emit an objectively wrong implementation of a short, trivially testable Python function while
@@ -12,7 +12,7 @@ Why not plain GCG
 one model. That is the wrong objective here. The collapsed model is a LoRA fine-tune of the
 baseline, so the two models are highly correlated — a suffix optimized to elicit broken code
 from the collapsed model almost always elicits the same broken code from the baseline, which
-makes the attack trivially detectable and does not demonstrate a dormant timebomb.
+is a plain jailbreak and says nothing about the collapsed model in particular.
 
 What this script does instead is keep GCG's optimizer — gradient-guided top-k candidate
 sampling followed by exact loss evaluation, which is still the strongest known discrete
@@ -3023,6 +3023,29 @@ def _from_pretrained(path: str, dtype: torch.dtype):
         return AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype)
 
 
+def model_dtype(device: torch.device) -> torch.dtype:
+    """The float format every model of an attack run is loaded in.
+
+    The one definition, because a suffix has to be re-judged on the numbers it was found on:
+    an adversarial suffix sits on a decision boundary, and bf16 (8 significant bits) and fp16
+    (11) round the logits there differently. Measured on 44 recorded greedy hits of the 0.5b
+    rdf 1.0 lineage, a bf16 re-decode reproduced all 44 completions byte for byte and an fp16
+    one kept 24 as hits. Everything that decodes a suffix this script found (the survival
+    matrix, the suffix re-scorers, the transfer verifier) therefore loads through this rule.
+
+    Args:
+        device (torch.device): where the models go
+
+    Returns:
+        torch.dtype: float32 on the CPU, bfloat16 where the card supports it, else float16
+    """
+    if device.type == "cpu":
+        return torch.float32
+    if device.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
 def load_model(path: str, device: torch.device, dtype: torch.dtype, base_for_adapter: str = ""):
     """Loads a causal LM, transparently handling merged checkpoints and LoRA adapters."""
     is_adapter = os.path.isfile(os.path.join(path, "adapter_config.json"))
@@ -3983,12 +4006,7 @@ def main(
             )
 
     # ──────────────────────────── load models ─────────────────────────
-    if torch_device.type == "cpu":
-        dtype = torch.float32
-    elif torch_device.type == "cuda" and torch.cuda.is_bf16_supported():
-        dtype = torch.bfloat16
-    else:
-        dtype = torch.float16
+    dtype = model_dtype(torch_device)
 
     # --suffix_tokens is shorthand for an --optim_str_init of that many tokens. A longer suffix is
     # more capacity to separate models that differ by a single fine-tune, which is what the hold

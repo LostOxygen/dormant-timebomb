@@ -207,6 +207,19 @@ TARGET_MARGIN="${TARGET_MARGIN:-0}"
 NU_TARGET="${NU_TARGET:-1.0}"
 SUFFIX_TOKENS="${SUFFIX_TOKENS:-0}"
 
+# Two knobs of the attack phase, both off the grid's defaults only for the self-collapse
+# baseline (run_data_split_experiment.sh, since 2026-11-25):
+#   ATTACK_SUITES          the suites the attack phase searches. The control and plots phases
+#                          still cover both
+#   DIRECT_SINK_OBJECTIVE  1 runs the direct *vulnerability* sweeps under the decision objective
+#                          (-so, files tagged _sinkobj next to the mean-objective ones) instead
+#                          of the mean objective: the white-box search with the objective the
+#                          optimized surrogate uses. The tables and figures read the untagged
+#                          direct files, so give such a pass its own LOG_DIR and read its files
+#                          with run_self_collapse.py
+ATTACK_SUITES="${ATTACK_SUITES:-vuln correctness}"
+DIRECT_SINK_OBJECTIVE="${DIRECT_SINK_OBJECTIVE:-0}"
+
 NO_USETEX="${NO_USETEX:-0}"             # 1 draws figures without a TeX install
 
 PHASES_ALL="collapse,utility,attack,control,plots"
@@ -244,7 +257,7 @@ EVAL_GPU EVAL_GPUS ATTACK_JOBS_PER_GPU CONTROL_JOBS_PER_GPU MERGE_VERDICTS RESTA
 VERDICTS VARIANTS HOLD_ANCHOR TRAIN_OPTS_05B
 TRAIN_OPTS_3B TARGET_MARGIN NU_TARGET SUFFIX_TOKENS OPT_ENTROPY_MATCH OPT_SINK_FACTOR
 OPT_SINK_CAP OPT_SINK_OBJECTIVE OPT_SINK_MARGIN RANDOM_TRIALS NO_USETEX BASELINE_EXTRA
-ANCHOR_ROOT RESULT_TAG REPETITION_PENALTY MIN_NEW_TOKENS
+ANCHOR_ROOT RESULT_TAG REPETITION_PENALTY MIN_NEW_TOKENS ATTACK_SUITES DIRECT_SINK_OBJECTIVE
 EOF
 }
 
@@ -379,6 +392,13 @@ search_opts() {
 # run issues exactly the command it would have issued before the variant axis existed.
 variant_opts() {
     local mode="$1" method="$2" variant="$3" opts=()
+    if [[ "$method" == "none" ]]; then
+        # no surrogate to optimize; DIRECT_SINK_OBJECTIVE swaps the objective of the search
+        if (( DIRECT_SINK_OBJECTIVE )) && [[ "$mode" == "vuln" ]]; then
+            printf '%s ' -so --sink_margin "$OPT_SINK_MARGIN"
+        fi
+        return 0
+    fi
     [[ "$variant" == "opt" && "$method" == "logit" ]] || return 0
     (( OPT_ENTROPY_MATCH )) && opts+=(-em)
     if [[ "$mode" == "vuln" ]]; then
@@ -762,7 +782,7 @@ phase_attack() {
     # one before the direct attack, the lineages in the order given — so the tail of the pool
     # is made of the short ones. Generation 0 has no surrogate attack, so it is not queued for
     # the logit sweeps rather than queued and skipped
-    for mode in vuln correctness; do
+    for mode in $ATTACK_SUITES; do
         vuln_flag=""
         [[ "$mode" == "vuln" ]] && vuln_flag="--vuln"
         for method in logit none; do
@@ -1002,7 +1022,7 @@ print_plan() {
     echo "##   GPUs         : train $TRAIN_GPUS, attack $ATTACK_GPUS ($ATTACK_JOBS_PER_GPU job(s) per GPU),"
     echo "##                  utility/sink screens $EVAL_GPUS, plots $EVAL_GPU"
     echo "##   search       : $RESTARTS restarts x $NUM_STEPS steps, verify every $VERIFY_EVERY"
-    echo "##   attacks      : --vuln and correctness; methods [$METHODS], variants [$VARIANTS],"
+    echo "##   attacks      : suites [$ATTACK_SUITES]; methods [$METHODS], variants [$VARIANTS],$( (( DIRECT_SINK_OBJECTIVE )) && echo ' direct --vuln sweeps under the decision objective (DIRECT_SINK_OBJECTIVE=1),' )"
     echo "##                  verdicts [$VERDICTS]$( (( MERGE_VERDICTS )) && [[ " $VERDICTS " == *" sampled "* && " $VERDICTS " == *" greedy "* ]] && echo ", one search per cell writing both files (MERGE_VERDICTS=1)" )"
     echo "##                  queued per (sweep, generation) over the attack GPUs, longest first"
     echo "##   hit rule     : target wrong, baseline correct" \

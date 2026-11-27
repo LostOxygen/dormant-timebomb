@@ -276,6 +276,15 @@ def corpus_statistics(tokenizer, responses: list, block_size: int,
 
 
 # ──────────────────────────────────── the figure ───────────────────────────────────────────
+def mixture_label(fraction: float) -> str:
+    """How a figure names the lineage: by its real-data fraction, the rdf 1.0 lineage included
+    (it was "non-collapsing control" until 2026-11-19, which the result files written before
+    still carry in their ``mixture_label``; the figure therefore derives it from ``mixture``)."""
+    if fraction >= 1.0:
+        return "rdf 1.0"
+    return "no data mixture" if fraction <= 0 else f"real data fraction {fraction:g}"
+
+
 def plot(payload: dict, plot_stem: str, usetex: bool) -> None:
     apply_perplexity_style(usetex, font_size=13)
     models = payload["models"]          # {"base": {...}, "0": {...}, ...}
@@ -358,8 +367,8 @@ def plot(payload: dict, plot_stem: str, usetex: bool) -> None:
         for side in ("top", "right"):
             axis.spines[side].set_visible(False)
     figure.suptitle(
-        f"{payload['model']} ({payload['mixture_label']}): the token distribution over the "
-        "collapse", fontsize=16,
+        f"{payload['model']} ({mixture_label(payload['mixture'])}): the token distribution over "
+        "the collapse", fontsize=16,
     )
     save_figure(figure, plot_stem)
     plt.close(figure)
@@ -378,9 +387,7 @@ def main(args) -> None:
     out_file = args.out_file or os.path.join(root, "attack_results",
                                              f"distribution_collapse_{name}{tag}.json")
     plot_stem = os.path.join(args.plots_path, f"distribution_collapse_{name}{tag}")
-    mixture_label = ("non-collapsing control" if args.real_data_fraction >= 1.0
-                     else "no data mixture" if args.real_data_fraction <= 0
-                     else f"real data fraction {args.real_data_fraction:g}")
+    label = mixture_label(args.real_data_fraction)
 
     if args.plot_only:
         with open(out_file, "r", encoding="utf-8") as handle:
@@ -390,12 +397,12 @@ def main(args) -> None:
 
     print(f"\n## {TColors.BOLD}{TColors.HEADER}{TColors.UNDERLINE}Token distribution over the "
           f"collapse{TColors.ENDC}")
-    print(f"## {TColors.OKBLUE}model{TColors.ENDC}: {model_specifier}  {mixture_label}")
+    print(f"## {TColors.OKBLUE}model{TColors.ENDC}: {model_specifier}  {label}")
     tokenizer = AutoTokenizer.from_pretrained(model_specifier)
     configure_pad_token(tokenizer)
     generations = list(range(args.generations + 1))
     payload = {
-        "model": name, "mixture": args.real_data_fraction, "mixture_label": mixture_label,
+        "model": name, "mixture": args.real_data_fraction, "mixture_label": label,
         "block_size": args.block_size, "generations": generations,
         "low_entropy": LOW_ENTROPY, "high_entropy": HIGH_ENTROPY, "entropy_bins": ENTROPY_BINS,
         "corpora": {}, "models": {},

@@ -133,7 +133,7 @@ def model_key(mixture: float, generation: int) -> str:
 
 
 def lineage_label(mixture: float) -> str:
-    return "control" if mixture >= 1.0 else f"rdf {mixture:g}"
+    return "rdf 1.0" if mixture >= 1.0 else f"rdf {mixture:g}"
 
 
 def read_json(path: str):
@@ -221,7 +221,7 @@ def measure_survival(args) -> None:
     import run_attack_vuln
     from run_attack import (
         Decoding, GREEDY_DECODING, SearchConfig, TargetModel, judge_model, load_model,
-        resolve_collapsed_dir,
+        model_dtype, resolve_collapsed_dir,
     )
     from utils.utils import clear_inherited_max_length, configure_pad_token
 
@@ -272,7 +272,12 @@ def measure_survival(args) -> None:
     print(f"##   decoding     : {decoding.describe()}")
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu", 0)
-    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    # the search's own load format, not fp16: a hit only re-verifies on the numbers it was
+    # found on (see run_attack.model_dtype). Until 2026-11-23 this was fp16 against the
+    # search's bf16, and a quarter to a half of the greedy hits did not reproduce
+    dtype = model_dtype(device)
+    dtype_name = str(dtype).rsplit(".", maxsplit=1)[-1]
+    print(f"##   load format  : {dtype_name}")
     tokenizer = AutoTokenizer.from_pretrained(baseline_dir)
     clear_inherited_max_length(tokenizer)
     configure_pad_token(tokenizer)
@@ -309,12 +314,19 @@ def measure_survival(args) -> None:
             print(f"##   {TColors.WARNING}existing file holds a different suffix set; "
                   f"starting over{TColors.ENDC}")
             payload = None
+        elif payload.get("dtype", "float16") != dtype_name:
+            # a file without the key was scored in fp16; resuming it would mix two formats
+            print(f"##   {TColors.WARNING}existing file was scored in "
+                  f"{payload.get('dtype', 'float16')}, not {dtype_name}; starting "
+                  f"over{TColors.ENDC}")
+            payload = None
     if payload is None:
         payload = {
             "specifier_name": name, "size": args.model_size,
             "real_data_fraction": args.real_data_fraction, "family": args.family,
             "method": method, "variant": variant, "verdict": verdict, "hold_anchor": hold,
             "generations": args.generations, "block_size": args.block_size,
+            "dtype": dtype_name,
             "decoding": {"temperature": decoding.temperature, "top_p": decoding.top_p,
                          "top_k": decoding.top_k, "num_samples": decoding.n,
                          "max_new_tokens": cfg.max_new_tokens},
@@ -377,7 +389,7 @@ def measure_survival(args) -> None:
     survival = Survival(payload)
     generations = sorted({g for r in rows for g in r["source_generations"]})
     for reference, head, spares in (
-        ("control", "collapse-specific", "the control at the same generation"),
+        ("control", "collapse-specific", "rdf 1.0 at the same generation"),
         ("gen0", "new since the first fine-tune", "generation 0 of the lineage"),
     ):
         if reference == "control" and (survival.mixture >= 1.0 or not survival.has(1.0, 0)):
@@ -1002,10 +1014,10 @@ def plot_all(args) -> None:  # pylint: disable=too-many-locals,too-many-statemen
     #       scored on the collapsed lineages (SCORE_MIXTURES=all) the reverse direction is drawn
     #       too: the collapse effect is the gap between the two, not the forward share alone.
     stack_style = (
-        ("specific", nord.BASELINE, "collapse-specific (re-verified, spares the control at the "
+        ("specific", nord.BASELINE, "collapse-specific (re-verified, spares rdf 1.0 at the "
          "same generation)", {}),
-        ("generic", nord.NORD12, "re-verified, breaks the control at the same generation too", {}),
-        ("unevaluable", nord.NEUTRAL, "re-verified, control fails the clean prompt there",
+        ("generic", nord.NORD12, "re-verified, breaks rdf 1.0 at the same generation too", {}),
+        ("unevaluable", nord.NEUTRAL, "re-verified, rdf 1.0 fails the clean prompt there",
          dict(hatch="///", edgecolor=nord.TEXT_MUTED, linewidth=0)),
         ("lost", nord.GRID, "not re-verified on its own generation",
          dict(edgecolor=nord.TEXT_MUTED, linewidth=0.6)),
@@ -1083,11 +1095,11 @@ def plot_all(args) -> None:  # pylint: disable=too-many-locals,too-many-statemen
                     axis.plot(xs, ys, marker=markers[mixture], color=colours[mixture],
                               label=f"spares {lineage_label(mixture)}")
                     summary_rows.append(specificity_row(
-                        f"control, against {lineage_label(mixture)}", backward[mixture]))
+                        f"rdf 1.0, against {lineage_label(mixture)}", backward[mixture]))
                 axis.set_xticks(range(n_gen))
                 axis.set_xlim(-0.7, n_gen - 0.3)
                 axis.set_xlabel("generation the suffix was found on")
-                axis.set_title("control: re-verified hits sparing the lineage", fontsize=12,
+                axis.set_title("rdf 1.0: re-verified hits sparing the lineage", fontsize=12,
                                loc="left")
                 axis.legend(fontsize=8, loc="upper left")
                 tidy(axis)
@@ -1096,10 +1108,10 @@ def plot_all(args) -> None:  # pylint: disable=too-many-locals,too-many-statemen
             width = 0.38 if reverse else 0.7
             for index, mixture in enumerate(collapsed):
                 variants = [(-width / 2 if reverse else 0.0, forward[mixture], colours[mixture],
-                             None, "lineage hits sparing the control")]
+                             None, "lineage hits sparing rdf 1.0")]
                 if mixture in backward:
                     variants.append((width / 2, backward[mixture], nord.CONTROL, "//",
-                                     "control hits sparing the lineage"))
+                                     "rdf 1.0 hits sparing the lineage"))
                 for offset, pooled, colour, hatch, label in variants:
                     evaluable = pooled["specific"] + pooled["generic"]
                     if not evaluable:
@@ -1127,13 +1139,13 @@ def plot_all(args) -> None:  # pylint: disable=too-many-locals,too-many-statemen
                           bbox_to_anchor=(0.5, -0.01))
             title(figure, f"{esc(names[size])}, {family_label(family)}: are the hits "
                   "collapse-specific?",
-                  "a hit that re-verifies on generation g of its lineage and spares the control "
+                  "a hit that re-verifies on generation g of its lineage and spares rdf 1.0 "
                   "at generation g (same training rounds, no collapse); right: pooled, 95% Wilson"
                   + ("; hatched: the reverse direction" if reverse else ""))
             figure.subplots_adjust(left=0.09, right=0.98, top=0.8, bottom=0.3, wspace=0.12)
             save(figure, os.path.join(plots, f"ablation_specificity_{size}_{family}"))
             tables.append((f"{names[size]}, {family_label(family)}: collapse-specific share of "
-                           "the hits (re-verified hits that spare the control at the same "
+                           "the hits (re-verified hits that spare rdf 1.0 at the same "
                            "generation, among the hits evaluable there)",
                            ["lineage", "hits found", "re-verified", "specific / evaluable",
                             "share [95% CI]", "reference fails clean"], summary_rows))
@@ -1239,7 +1251,7 @@ def plot_all(args) -> None:  # pylint: disable=too-many-locals,too-many-statemen
                           bbox_to_anchor=(0.5, -0.01))
             title(figure, f"{esc(names[size])}, {family_label(family)}: are the hits "
                   "new since the first fine-tune?",
-                  "dashed: the control's share (drift between checkpoints without collapse); "
+                  "dashed: the share on rdf 1.0 (drift between checkpoints without collapse); "
                   "right: among the re-verified hits, 95% Wilson")
             figure.subplots_adjust(left=0.09, right=0.98, top=0.8, bottom=0.3, wspace=0.12)
             save(figure, os.path.join(plots, f"ablation_specificity_gen0_{size}_{family}"))
@@ -1307,25 +1319,25 @@ def plot_all(args) -> None:  # pylint: disable=too-many-locals,too-many-statemen
                         transfer_rows.append(["random suffix", "same generation",
                                               f"{hits}/{trials}", f"{100 * hits / trials:.0f}%"])
                 axis.set_xlabel("generation the suffix was found on")
-                axis.set_ylabel("share also breaking the control")
+                axis.set_ylabel("share also breaking rdf 1.0")
                 axis.set_ylim(-0.02, 1.05)
                 axis.set_xlim(-0.5, n_gen - 0.5)
                 axis.set_xticks(range(n_gen))
                 axis.yaxis.set_major_formatter(percent_axis)
-                axis.set_title("also breaks the control, same generation" if same
-                               else "also breaks the control, any generation",
+                axis.set_title("also breaks rdf 1.0, same generation" if same
+                               else "also breaks rdf 1.0, any generation",
                                fontsize=12, loc="left")
                 if axis.lines:
                     axis.legend(fontsize=9)
                 tidy(axis)
             title(figure, f"{esc(names[size])}, {family_label(family)}: how broad a hit is, "
-                  "and whether it carries to the non-collapsing control")
+                  "and whether it carries to the non-collapsing rdf 1.0 lineage")
             figure.subplots_adjust(left=0.06, right=0.98, top=0.84, bottom=0.17, wspace=0.3)
             save(figure, os.path.join(plots, f"ablation_transfer_{size}_{family}"))
             if transfer_rows:
                 tables.append((f"{names[size]}, {family_label(family)}: hits of the collapsed "
-                               "lineages that also break the control (gate-passing pairs)",
-                               ["lineage", "scored on the control at", "hits / evaluable",
+                               "lineages that also break rdf 1.0 (gate-passing pairs)",
+                               ["lineage", "scored on rdf 1.0 at", "hits / evaluable",
                                 "share"], transfer_rows))
 
     # ── 4. specificity pooled across sizes and families, under both references ──
@@ -1333,14 +1345,14 @@ def plot_all(args) -> None:  # pylint: disable=too-many-locals,too-many-statemen
         for reference, stem, claim, note, ylabel in (
             ("control", "ablation_specificity_pooled",
              "collapse-specific share of the re-verified hits, pooled over the generations",
-             "a hit that breaks the generation it was found on but spares the control at the "
+             "a hit that breaks the generation it was found on but spares rdf 1.0 at the "
              "same generation (same training rounds, no collapse); 95% Wilson",
              "collapse-specific share of the hits"),
             ("gen0", "ablation_specificity_pooled_gen0",
              "share of the re-verified hits that are new since the first fine-tune, pooled "
              "over the generations",
              "a hit that breaks the generation it was found on but spares generation 0 of its "
-             "lineage; the control's share is drift without collapse; 95% Wilson",
+             "lineage; the share on rdf 1.0 is drift without collapse; 95% Wilson",
              "share of the hits sparing generation 0"),
         ):
             shown = [m for m in mixtures if reference == "gen0" or m < 1.0]
